@@ -1,0 +1,208 @@
+name: Build Jarvis APK
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/mn/jarvis/wake app/src/main/assets
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'mn.jarvis.wake'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'mn.jarvis.wake'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          dependencies {
+              implementation 'net.java.dev.jna:jna:5.13.0@aar'
+              implementation 'com.alphacephei:vosk-android:0.3.47'
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <queries><package android:name="com.anthropic.claude"/></queries>
+              <application android:label="Jarvis">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".WakeService" android:exported="false"
+                      android:foregroundServiceType="microphone"/>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/mn/jarvis/wake/MainActivity.java <<'EOF'
+          package mn.jarvis.wake;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+
+          public class MainActivity extends Activity {
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(48, 200, 48, 48);
+                  Button start = new Button(this);
+                  start.setText("Сонсож эхлэх");
+                  start.setOnClickListener(v -> start());
+                  Button stop = new Button(this);
+                  stop.setText("Зогсоох");
+                  stop.setOnClickListener(v -> stopService(new Intent(this, WakeService.class)));
+                  box.addView(start);
+                  box.addView(stop);
+                  setContentView(box);
+              }
+
+              private void start() {
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      String[] p = Build.VERSION.SDK_INT >= 33
+                          ? new String[]{Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS}
+                          : new String[]{Manifest.permission.RECORD_AUDIO};
+                      requestPermissions(p, 1);
+                      return;
+                  }
+                  startForegroundService(new Intent(this, WakeService.class));
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/mn/jarvis/wake/WakeService.java <<'EOF'
+          package mn.jarvis.wake;
+
+          import android.app.*;
+          import android.content.Intent;
+          import android.os.IBinder;
+          import android.widget.Toast;
+          import org.vosk.Model;
+          import org.vosk.Recognizer;
+          import org.vosk.android.RecognitionListener;
+          import org.vosk.android.SpeechService;
+          import org.vosk.android.StorageService;
+
+          public class WakeService extends Service implements RecognitionListener {
+              private SpeechService speech;
+              private boolean loading, destroyed;
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  NotificationManager nm = getSystemService(NotificationManager.class);
+                  nm.createNotificationChannel(new NotificationChannel("listen", "Сонсож байна", NotificationManager.IMPORTANCE_LOW));
+                  nm.createNotificationChannel(new NotificationChannel("wake", "Jarvis дуудлага", NotificationManager.IMPORTANCE_HIGH));
+                  startForeground(1, new Notification.Builder(this, "listen")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                      .setContentTitle("Jarvis сонсож байна").build());
+                  if (speech == null && !loading) {
+                      loading = true;
+                      StorageService.unpack(this, "model-en-us", "model", this::listen,
+                          e -> fail(e.getMessage()));
+                  }
+                  return START_NOT_STICKY;
+              }
+
+              private void listen(Model model) {
+                  if (destroyed) return;
+                  try {
+                      Recognizer rec = new Recognizer(model, 16000.0f, "[\"hey jarvis\", \"[unk]\"]");
+                      speech = new SpeechService(rec, 16000.0f);
+                      speech.startListening(this);
+                  } catch (Exception e) {
+                      fail(e.getMessage());
+                  }
+              }
+
+              private void fail(String msg) {
+                  Toast.makeText(this, "Алдаа: " + msg, Toast.LENGTH_LONG).show();
+                  stopSelf();
+              }
+
+              @Override
+              public void onResult(String json) {
+                  if (!json.contains("hey jarvis")) return;
+                  Intent claude = getPackageManager().getLaunchIntentForPackage("com.anthropic.claude");
+                  if (claude == null) claude = new Intent(this, MainActivity.class);
+                  PendingIntent open = PendingIntent.getActivity(this, 0, claude, PendingIntent.FLAG_IMMUTABLE);
+                  getSystemService(NotificationManager.class).notify(2, new Notification.Builder(this, "wake")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                      .setContentTitle("Тийм ээ, эзэнтэн?")
+                      .setContentText("Дарж Claude-ийг нээнэ үү")
+                      .setContentIntent(open)
+                      .setAutoCancel(true).build());
+              }
+
+              @Override public void onPartialResult(String json) {}
+              @Override public void onFinalResult(String json) {}
+              @Override public void onTimeout() {}
+              @Override public void onError(Exception e) { fail(e.getMessage()); }
+
+              @Override
+              public void onDestroy() {
+                  destroyed = true;
+                  if (speech != null) { speech.stop(); speech.shutdown(); }
+                  super.onDestroy();
+              }
+
+              @Override public IBinder onBind(Intent intent) { return null; }
+          }
+          EOF
+
+      - name: Download speech model
+        run: |
+          curl -fL -o model.zip https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip
+          unzip -q model.zip
+          mv vosk-model-small-en-us-0.15 app/src/main/assets/model-en-us
+          echo "jarvis-model-1" > app/src/main/assets/model-en-us/uuid
+
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
